@@ -761,6 +761,13 @@ class AgentRunner:
                     final_content = clean or spec.error_message or _DEFAULT_ERROR_MESSAGE
                 stop_reason = "error"
                 error = final_content
+                # noabot: after moderation exhausts its retries, the fresh tool
+                # payloads that tripped it (scraped pages, repo listings) must
+                # not persist — they would ride the keep-recent window and
+                # blackhole EVERY later turn of the session (2026-09-12 and
+                # 2026-10-25 incidents, both "one bad scrape poisons the chat").
+                if LLMProvider.is_moderation_retry_response(response):
+                    self._withhold_turn_tool_payloads(messages)
                 self._append_model_error_placeholder(messages)
                 context.final_content = final_content
                 context.error = error
@@ -1671,6 +1678,25 @@ class AgentRunner:
         if messages and messages[-1].get("role") == "assistant" and not messages[-1].get("tool_calls"):
             return
         messages.append(build_assistant_message(_PERSISTED_MODEL_ERROR_PLACEHOLDER))
+
+    # noabot: placeholder for tool payloads that tripped provider moderation.
+    _MODERATION_WITHHELD_MESSAGE = "[tool result withheld: rejected by provider content moderation]"
+
+    @classmethod
+    def _withhold_turn_tool_payloads(cls, messages: list[dict[str, Any]]) -> None:
+        """Placeholder this turn's tool outputs after a moderation failure.
+
+        Only messages after the most recent user message — the payloads
+        freshly produced by the failed turn — are touched; earlier history is
+        left to the provider egress trim (trim_stale_tool_results).
+        """
+        last_user = max(
+            (i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1
+        )
+        for i in range(last_user + 1, len(messages)):
+            m = messages[i]
+            if m.get("role") == "tool" and isinstance(m.get("content"), str) and m["content"]:
+                m["content"] = cls._MODERATION_WITHHELD_MESSAGE
 
     def _partition_tool_batches(
         self,
