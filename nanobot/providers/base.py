@@ -500,36 +500,84 @@ class LLMProvider(ABC):
     # payloads never reach the provider; the session file keeps everything,
     # the most recent results stay intact, and short errors stay informative.
     _WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
-    _TOOL_TRIM_KEEP_RECENT = 8
+    _TOOL_TRIM_KEEP_RECENT = 5
     _TOOL_TRIM_STALE_CHARS = 400
     _TOOL_TRIM_PLACEHOLDER = "[stale tool result trimmed for provider moderation]"
 
     @classmethod
     def trim_stale_tool_results(
-        cls, messages: list[dict[str, Any]]
+        cls,
+        messages: list[dict[str, Any]],
+        *,
+        keep_recent: int | None = None,
+        strip_all: bool = False,
     ) -> list[dict[str, Any]]:
         """Placeholder stale tool results outside the recent-keep window.
 
         Web scrape results are trimmed unconditionally; any other tool result
         only when it is bulk text (> _TOOL_TRIM_STALE_CHARS), so small errors
-        and normal command output keep their meaning in history.
+        and normal command output keep their meaning in history. keep_recent /
+        strip_all expose the knobs used by the moderation density fallback.
         """
+        keep = cls._TOOL_TRIM_KEEP_RECENT if keep_recent is None else keep_recent
         tool_positions = [
             i for i, m in enumerate(messages) if m.get("role") == "tool"
         ]
-        stale = tool_positions[: -cls._TOOL_TRIM_KEEP_RECENT]
+        stale = tool_positions[: -keep] if keep > 0 else tool_positions
         trimmed: list[dict[str, Any]] | None = None
         for i in stale:
             m = messages[i]
             content = m.get("content")
-            if not isinstance(content, str):
+            if not isinstance(content, str) or not content:
                 continue
             name = str(m.get("name") or "")
-            if name in cls._WEB_TOOL_NAMES or len(content) > cls._TOOL_TRIM_STALE_CHARS:
+            if strip_all or name in cls._WEB_TOOL_NAMES or len(content) > cls._TOOL_TRIM_STALE_CHARS:
                 if trimmed is None:
                     trimmed = list(messages)
                 trimmed[i] = {**m, "content": cls._TOOL_TRIM_PLACEHOLDER}
         return messages if trimmed is None else trimmed
+
+    async def _moderation_density_fallback(
+        self,
+        call: Callable[..., Awaitable[LLMResponse]],
+        kw: dict[str, Any],
+        response: LLMResponse,
+    ) -> LLMResponse | None:
+        """Thin the request and take one more shot when moderation blocked it.
+
+        Aliyun-style input review rejects the WHOLE assembled context once the
+        accumulated bulk (history tool payloads, scraped pages, repo listings)
+        crosses its density bar — every identical retry dies the same way, so
+        the turn blackholed and the poisoned window even leaked into later
+        turns (2026-09-12 / 2026-10-25 / 2026-10-26 incidents). Instead of
+        giving up, progressively drop tool payloads (keep 2 → drop ALL) and
+        retry; the conversation itself stays intact.
+        """
+        if not (
+            self.is_moderation_retry_response(response)
+            or "data_inspection_failed" in (response.content or "").lower()
+        ):
+            return None
+        messages = kw.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return None
+        for keep, strip_all in ((2, False), (0, True)):
+            degraded = self.trim_stale_tool_results(
+                messages, keep_recent=keep, strip_all=strip_all
+            )
+            if degraded == messages:
+                continue  # nothing left to thin at this level
+            logger.warning(
+                "Moderation density fallback: retrying thinned request (keep={})",
+                keep,
+            )
+            try:
+                attempt = await call(**{**kw, "messages": degraded})
+            except Exception:
+                continue
+            if attempt.finish_reason != "error":
+                return attempt
+        return None
 
     @staticmethod
     def _sanitize_request_messages(
@@ -1215,6 +1263,12 @@ class LLMProvider(ABC):
                 return response
 
             if not persistent and attempt > len(delays):
+                # noabot: moderation rejections are deterministic for an
+                # identical payload — try progressively thinned requests
+                # before blackholing the turn.
+                fallback = await self._moderation_density_fallback(call, kw, response)
+                if fallback is not None:
+                    return fallback
                 logger.warning(
                     "LLM request failed after {} retries, giving up: {}",
                     attempt,
